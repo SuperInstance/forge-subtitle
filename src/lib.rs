@@ -1,3 +1,7 @@
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -30,11 +34,14 @@ impl SubtitleDecomposer {
     // ── Detection ────────────────────────────────────────────────────────
 
     pub fn detect_format(input: &str) -> SubFormat {
-        let trimmed = input.trim();
+        let trimmed = input.trim_start_matches('\u{feff}').trim();
         if trimmed.starts_with("WEBVTT") {
             SubFormat::VTT
         } else if trimmed.starts_with('1')
-            || trimmed.split_whitespace().next().is_some_and(|n| n.parse::<u32>().is_ok())
+            || trimmed
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.parse::<u32>().is_ok())
         {
             // Heuristic: SRT starts with a sequence number (usually 1)
             SubFormat::SRT
@@ -45,92 +52,44 @@ impl SubtitleDecomposer {
 
     // ── Parsing ──────────────────────────────────────────────────────────
 
+    /// Parse SRT, skipping any block that is not a valid cue.
+    /// Use [`try_parse_srt`](Self::try_parse_srt) to be told instead.
     pub fn parse_srt(input: &str) -> Vec<SubtitleTile> {
-        let mut tiles = Vec::new();
-        for block in input.trim().split("\n\n") {
-            let lines: Vec<&str> = block.lines().collect();
-            if lines.len() < 3 {
-                continue;
-            }
-            let index = match lines[0].trim().parse::<u32>() {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-            let (start_ms, end_ms) = match parse_srt_timestamp(lines[1].trim()) {
-                Some(t) => t,
-                None => continue,
-            };
-            let text = lines[2..].join("\n");
-            tiles.push(SubtitleTile {
-                id: Uuid::new_v4(),
-                index,
-                start_ms,
-                end_ms,
-                text,
-                meta: HashMap::new(),
-            });
-        }
-        tiles
+        blocks(input).filter_map(|b| srt_cue(&b)).collect()
     }
 
+    /// Parse SRT, failing on the first block that is not a valid cue.
+    pub fn try_parse_srt(input: &str) -> Result<Vec<SubtitleTile>, ParseError> {
+        blocks(input)
+            .enumerate()
+            .map(|(i, b)| srt_cue(&b).ok_or(ParseError { block: i + 1 }))
+            .collect()
+    }
+
+    /// Parse WebVTT, skipping any block that is not a valid cue.
+    /// Use [`try_parse_vtt`](Self::try_parse_vtt) to be told instead.
     pub fn parse_vtt(input: &str) -> Vec<SubtitleTile> {
-        let mut tiles = Vec::new();
-        let mut idx: u32 = 0;
-        // Strip the WEBVTT header line and any metadata
-        let body = input.trim_start();
-        let mut in_header = true;
-        for block in body.split("\n\n") {
-            if in_header {
-                // Skip WEBVTT header block
-                in_header = false;
-                if block.starts_with("WEBVTT") {
-                    continue;
-                }
-            }
-            let lines: Vec<&str> = block.lines().collect();
-            if lines.is_empty() {
-                continue;
-            }
-            // Find the timestamp line
-            let ts_line_idx = lines
-                .iter()
-                .position(|l| l.contains("-->"))
-                .unwrap_or(0);
-            // If first line is a cue identifier (no -->), index is that line
-            let cue_id = if ts_line_idx > 0 {
-                Some(lines[0].trim().to_string())
-            } else {
-                None
-            };
-            let ts_line = lines[ts_line_idx].trim();
-            let (start_ms, end_ms) = match parse_vtt_timestamp(ts_line) {
-                Some(t) => t,
-                None => continue,
-            };
-            let text = if lines.len() > ts_line_idx + 1 {
-                lines[ts_line_idx + 1..].join("\n")
-            } else {
-                String::new()
-            };
-            idx += 1;
-            let mut meta = HashMap::new();
-            if let Some(id) = cue_id {
-                meta.insert("cue_id".to_string(), id);
-            }
-            tiles.push(SubtitleTile {
-                id: Uuid::new_v4(),
-                index: idx,
-                start_ms,
-                end_ms,
-                text,
-                meta,
-            });
-        }
-        tiles
+        number(
+            blocks(input)
+                .filter(|b| !is_vtt_extra(b))
+                .filter_map(|b| vtt_cue(&b)),
+        )
+    }
+
+    /// Parse WebVTT, failing on the first block that is not a valid cue.
+    /// The header and `NOTE`, `STYLE` and `REGION` blocks are not cues.
+    pub fn try_parse_vtt(input: &str) -> Result<Vec<SubtitleTile>, ParseError> {
+        let cues: Result<Vec<_>, _> = blocks(input)
+            .enumerate()
+            .filter(|(_, b)| !is_vtt_extra(b))
+            .map(|(i, b)| vtt_cue(&b).ok_or(ParseError { block: i + 1 }))
+            .collect();
+        Ok(number(cues?.into_iter()))
     }
 
     // ── Output ───────────────────────────────────────────────────────────
 
+    /// Blank lines inside a cue's text are dropped: they would end the cue.
     pub fn to_srt(tiles: &[SubtitleTile]) -> String {
         tiles
             .iter()
@@ -141,23 +100,27 @@ impl SubtitleDecomposer {
                     i + 1,
                     fmt_srt_ts(t.start_ms),
                     fmt_srt_ts(t.end_ms),
-                    t.text
+                    one_block(&t.text)
                 )
             })
             .collect::<Vec<_>>()
             .join("\n\n")
     }
 
+    /// Writes each tile's `cue_id` and `settings` metadata when present.
     pub fn to_vtt(tiles: &[SubtitleTile]) -> String {
         let body = tiles
             .iter()
             .map(|t| {
+                let id = t.meta.get("cue_id").map(|id| format!("{id}\n"));
+                let settings = t.meta.get("settings").map(|s| format!(" {s}"));
                 format!(
-                    "{}\n{} --> {}\n{}",
-                    t.index,
+                    "{}{} --> {}{}\n{}",
+                    id.unwrap_or_default(),
                     fmt_vtt_ts(t.start_ms),
                     fmt_vtt_ts(t.end_ms),
-                    t.text
+                    settings.unwrap_or_default(),
+                    one_block(&t.text)
                 )
             })
             .collect::<Vec<_>>()
@@ -171,8 +134,8 @@ impl SubtitleDecomposer {
         tiles
             .iter()
             .map(|t| {
-                let start = clamp(t.start_ms as i64 + offset_ms);
-                let end = clamp(t.end_ms as i64 + offset_ms);
+                let start = t.start_ms.saturating_add_signed(offset_ms);
+                let end = t.end_ms.saturating_add_signed(offset_ms);
                 SubtitleTile {
                     id: t.id,
                     index: t.index,
@@ -205,12 +168,12 @@ impl SubtitleDecomposer {
         let mut idx = current.index;
 
         for tile in &sorted[1..] {
-            if tile.start_ms <= current.end_ms + max_gap_ms {
+            if tile.start_ms <= current.end_ms.saturating_add(max_gap_ms) {
                 // Merge: extend time, concatenate text
                 current.end_ms = current.end_ms.max(tile.end_ms);
                 current.text = format!("{} {}", current.text, tile.text);
             } else {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 result.push(std::mem::replace(
                     &mut current,
                     SubtitleTile {
@@ -229,15 +192,15 @@ impl SubtitleDecomposer {
     }
 
     pub fn split_long(tile: &SubtitleTile, max_chars: usize) -> Vec<SubtitleTile> {
-        if tile.text.len() <= max_chars {
+        if tile.text.chars().count() <= max_chars {
             return vec![tile.clone()];
         }
         let words: Vec<&str> = tile.text.split_whitespace().collect();
         let mut tiles = Vec::new();
         let mut line = String::new();
         let mut line_start = tile.start_ms;
-        let total_duration = (tile.end_ms - tile.start_ms) as f64;
-        let total_chars = tile.text.len() as f64;
+        let total_duration = tile.end_ms.saturating_sub(tile.start_ms) as f64;
+        let total_chars = tile.text.chars().count() as f64;
 
         for word in &words {
             let candidate = if line.is_empty() {
@@ -245,9 +208,9 @@ impl SubtitleDecomposer {
             } else {
                 format!("{line} {word}")
             };
-            if candidate.len() > max_chars && !line.is_empty() {
-                let frac = line.len() as f64 / total_chars;
-                let line_end = line_start + (frac * total_duration) as u64;
+            if candidate.chars().count() > max_chars && !line.is_empty() {
+                let frac = line.chars().count() as f64 / total_chars;
+                let line_end = line_start.saturating_add((frac * total_duration) as u64);
                 tiles.push(SubtitleTile {
                     id: Uuid::new_v4(),
                     index: tile.index,
@@ -281,51 +244,141 @@ impl SubtitleDecomposer {
         }
         let min = tiles.iter().map(|t| t.start_ms).min().unwrap();
         let max = tiles.iter().map(|t| t.end_ms).max().unwrap();
-        (max - min) as f64 / 1000.0
+        max.saturating_sub(min) as f64 / 1000.0
     }
 
     pub fn total_text(tiles: &[SubtitleTile]) -> String {
-        tiles.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+        tiles
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-fn clamp(v: i64) -> u64 {
-    v.max(0) as u64
+/// A block that is not a valid cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseError {
+    /// Position of the block in the file, counting from 1.
+    pub block: usize,
 }
 
-fn parse_srt_timestamp(line: &str) -> Option<(u64, u64)> {
-    // 00:01:23,456 --> 00:02:34,567
-    let parts: Vec<&str> = line.split("-->").collect();
-    if parts.len() != 2 {
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "block {} is not a valid cue", self.block)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// The non-empty runs of lines, whatever the line endings.
+fn blocks(input: &str) -> impl Iterator<Item = Vec<String>> {
+    let text = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut all: Vec<Vec<String>> = vec![Vec::new()];
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            all.push(Vec::new());
+        } else if let Some(last) = all.last_mut() {
+            last.push(line.to_string());
+        }
+    }
+    all.into_iter().filter(|b| !b.is_empty())
+}
+
+fn tile(index: u32, (start_ms, end_ms): (u64, u64), text: &[String]) -> SubtitleTile {
+    SubtitleTile {
+        id: Uuid::new_v4(),
+        index,
+        start_ms,
+        end_ms,
+        text: text.join("\n"),
+        meta: HashMap::new(),
+    }
+}
+
+fn srt_cue(lines: &[String]) -> Option<SubtitleTile> {
+    let index = lines.first()?.trim().parse().ok()?;
+    // Some SRT files put position hints after the end time.
+    let (times, _) = timing(lines.get(1)?, &[',', '.'])?;
+    Some(tile(index, times, &lines[2..]))
+}
+
+fn is_vtt_extra(lines: &[String]) -> bool {
+    let first = lines[0].split_whitespace().next().unwrap_or("");
+    matches!(first, "WEBVTT" | "NOTE" | "STYLE" | "REGION") && !lines[0].contains("-->")
+}
+
+fn vtt_cue(lines: &[String]) -> Option<SubtitleTile> {
+    // The timing is the first line, or the second after a cue identifier.
+    let at = usize::from(!lines.first()?.contains("-->"));
+    let (times, settings) = timing(lines.get(at)?, &['.'])?;
+    let mut cue = tile(0, times, &lines[at + 1..]);
+    if at == 1 {
+        cue.meta
+            .insert("cue_id".to_string(), lines[0].trim().to_string());
+    }
+    if !settings.is_empty() {
+        cue.meta
+            .insert("settings".to_string(), settings.to_string());
+    }
+    Some(cue)
+}
+
+fn number(cues: impl Iterator<Item = SubtitleTile>) -> Vec<SubtitleTile> {
+    cues.zip(1u32..)
+        .map(|(mut cue, index)| {
+            cue.index = index;
+            cue
+        })
+        .collect()
+}
+
+/// `start --> end [settings]`, with `end` not before `start`.
+fn timing<'a>(line: &'a str, separators: &[char]) -> Option<((u64, u64), &'a str)> {
+    let (start, rest) = line.split_once("-->")?;
+    let rest = rest.trim();
+    let (end, settings) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let start = ts_to_ms(start.trim(), separators)?;
+    let end = ts_to_ms(end, separators)?;
+    (start <= end).then_some(((start, end), settings.trim()))
+}
+
+/// `HH:MM:SS,mmm` or `MM:SS,mmm`.
+fn ts_to_ms(ts: &str, separators: &[char]) -> Option<u64> {
+    fn digits(s: &str) -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (main, frac) = ts.split_once(separators)?;
+    if frac.len() != 3 {
         return None;
     }
-    Some((ts_to_ms(parts[0].trim(), ','), ts_to_ms(parts[1].trim(), ',')))
-}
-
-fn parse_vtt_timestamp(line: &str) -> Option<(u64, u64)> {
-    // 00:01:23.456 --> 00:02:34.567
-    let parts: Vec<&str> = line.split("-->").collect();
-    if parts.len() != 2 {
+    let parts: Vec<&str> = main.split(':').collect();
+    let (h, m, s) = match parts[..] {
+        [h, m, s] => (digits(h)?, digits(m)?, digits(s)?),
+        [m, s] => (0, digits(m)?, digits(s)?),
+        _ => return None,
+    };
+    if m >= 60 || s >= 60 {
         return None;
     }
-    Some((ts_to_ms(parts[0].trim(), '.'), ts_to_ms(parts[1].trim(), '.')))
+    h.checked_mul(3_600_000)?
+        .checked_add(m * 60_000 + s * 1000 + digits(frac)?)
 }
 
-fn ts_to_ms(ts: &str, frac_sep: char) -> u64 {
-    // Handles HH:MM:SS,mmm and MM:SS,mmm
-    let main_frac: Vec<&str> = ts.split(frac_sep).collect();
-    let ms: u64 = main_frac.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let time_parts: Vec<u64> = main_frac[0]
-        .split(':')
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    match time_parts.len() {
-        3 => time_parts[0] * 3600000 + time_parts[1] * 60000 + time_parts[2] * 1000 + ms,
-        2 => time_parts[0] * 60000 + time_parts[1] * 1000 + ms,
-        _ => ms,
-    }
+/// Text without blank lines.
+fn one_block(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn fmt_srt_ts(ms: u64) -> String {
@@ -421,17 +474,26 @@ mod tests {
 
     #[test]
     fn detect_srt() {
-        assert_eq!(SubtitleDecomposer::detect_format(sample_srt()), SubFormat::SRT);
+        assert_eq!(
+            SubtitleDecomposer::detect_format(sample_srt()),
+            SubFormat::SRT
+        );
     }
 
     #[test]
     fn detect_vtt() {
-        assert_eq!(SubtitleDecomposer::detect_format(sample_vtt()), SubFormat::VTT);
+        assert_eq!(
+            SubtitleDecomposer::detect_format(sample_vtt()),
+            SubFormat::VTT
+        );
     }
 
     #[test]
     fn detect_unknown() {
-        assert_eq!(SubtitleDecomposer::detect_format("random gibberish"), SubFormat::Unknown);
+        assert_eq!(
+            SubtitleDecomposer::detect_format("random gibberish"),
+            SubFormat::Unknown
+        );
     }
 
     // ── Shift timing ─────────────────────────────────────────────────

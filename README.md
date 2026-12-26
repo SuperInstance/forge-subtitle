@@ -17,10 +17,12 @@ Each tile is an independent unit with an ID, timing, text, and metadata. Transfo
 ## Quick Start
 
 ```rust
-use forge_subtitle::{SubtitleDecomposer, SubFormat};
+use forge_subtitle::SubtitleDecomposer;
 
-// Parse
-let tiles = SubtitleDecomposer::parse_srt(&srt_content);
+let srt_content = "1\r\n00:00:06,000 --> 00:00:07,500\r\nAhoy\r\n";
+
+// Parse (try_parse_srt reports a bad block instead of skipping it)
+let tiles = SubtitleDecomposer::parse_srt(srt_content);
 
 // Shift all subtitles 2 seconds forward
 let shifted = SubtitleDecomposer::shift_timing(&tiles, 2000);
@@ -57,6 +59,7 @@ All methods are associated functions (no state).
 | `detect_format(input)` | Detect SRT, VTT, or Unknown |
 | `parse_srt(input)` | Parse SRT into tiles |
 | `parse_vtt(input)` | Parse VTT into tiles |
+| `try_parse_srt`, `try_parse_vtt` | The same, but a bad block is a `ParseError` |
 | `to_srt(tiles)` | Serialize tiles to SRT |
 | `to_vtt(tiles)` | Serialize tiles to VTT |
 | `shift_timing(tiles, offset_ms)` | Shift all times by offset (can be negative) |
@@ -65,6 +68,17 @@ All methods are associated functions (no state).
 | `split_long(tile, max_chars)` | Split a tile's text at word boundaries |
 | `duration_seconds(tiles)` | Total span from first start to last end |
 | `total_text(tiles)` | Concatenate all tile text |
+
+## Install
+
+```toml
+[dependencies]
+forge-subtitle = "0.2"   # see crates.io
+```
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Dependencies
 

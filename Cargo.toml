@@ -1,9 +1,10 @@
 [package]
 name = "forge-subtitle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Subtitle decomposition into tiles — the SubForge pattern, generalized"
 license = "MIT"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 repository = "https://github.com/SuperInstance/forge-subtitle"
 keywords = ["subtitle", "srt", "vtt", "subforge", "tiles"]
 categories = ["parser-implementations", "multimedia"]
