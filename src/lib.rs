@@ -34,7 +34,10 @@ impl SubtitleDecomposer {
         if trimmed.starts_with("WEBVTT") {
             SubFormat::VTT
         } else if trimmed.starts_with('1')
-            || trimmed.split_whitespace().next().is_some_and(|n| n.parse::<u32>().is_ok())
+            || trimmed
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.parse::<u32>().is_ok())
         {
             // Heuristic: SRT starts with a sequence number (usually 1)
             SubFormat::SRT
@@ -92,10 +95,7 @@ impl SubtitleDecomposer {
                 continue;
             }
             // Find the timestamp line
-            let ts_line_idx = lines
-                .iter()
-                .position(|l| l.contains("-->"))
-                .unwrap_or(0);
+            let ts_line_idx = lines.iter().position(|l| l.contains("-->")).unwrap_or(0);
             // If first line is a cue identifier (no -->), index is that line
             let cue_id = if ts_line_idx > 0 {
                 Some(lines[0].trim().to_string())
@@ -285,7 +285,11 @@ impl SubtitleDecomposer {
     }
 
     pub fn total_text(tiles: &[SubtitleTile]) -> String {
-        tiles.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+        tiles
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -301,7 +305,10 @@ fn parse_srt_timestamp(line: &str) -> Option<(u64, u64)> {
     if parts.len() != 2 {
         return None;
     }
-    Some((ts_to_ms(parts[0].trim(), ','), ts_to_ms(parts[1].trim(), ',')))
+    Some((
+        ts_to_ms(parts[0].trim(), ','),
+        ts_to_ms(parts[1].trim(), ','),
+    ))
 }
 
 fn parse_vtt_timestamp(line: &str) -> Option<(u64, u64)> {
@@ -310,7 +317,10 @@ fn parse_vtt_timestamp(line: &str) -> Option<(u64, u64)> {
     if parts.len() != 2 {
         return None;
     }
-    Some((ts_to_ms(parts[0].trim(), '.'), ts_to_ms(parts[1].trim(), '.')))
+    Some((
+        ts_to_ms(parts[0].trim(), '.'),
+        ts_to_ms(parts[1].trim(), '.'),
+    ))
 }
 
 fn ts_to_ms(ts: &str, frac_sep: char) -> u64 {
@@ -421,17 +431,26 @@ mod tests {
 
     #[test]
     fn detect_srt() {
-        assert_eq!(SubtitleDecomposer::detect_format(sample_srt()), SubFormat::SRT);
+        assert_eq!(
+            SubtitleDecomposer::detect_format(sample_srt()),
+            SubFormat::SRT
+        );
     }
 
     #[test]
     fn detect_vtt() {
-        assert_eq!(SubtitleDecomposer::detect_format(sample_vtt()), SubFormat::VTT);
+        assert_eq!(
+            SubtitleDecomposer::detect_format(sample_vtt()),
+            SubFormat::VTT
+        );
     }
 
     #[test]
     fn detect_unknown() {
-        assert_eq!(SubtitleDecomposer::detect_format("random gibberish"), SubFormat::Unknown);
+        assert_eq!(
+            SubtitleDecomposer::detect_format("random gibberish"),
+            SubFormat::Unknown
+        );
     }
 
     // ── Shift timing ─────────────────────────────────────────────────
